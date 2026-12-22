@@ -1,0 +1,7 @@
+Wolf Link 1.3.0-1 GPL packaging revision (2026-12-22)
+PASS: original application source and both artwork files byte-identical.
+PASS: offscreen UI assertions, mocked diagnostics and Wi-Fi simulations.
+PASS: Debian build, SHA-256 manifest and packaged application/licence comparison.
+NOT TESTED: new package installation on Scott's physical Kali laptop, actual
+Wi-Fi connection changes, hardware radio switches and other distributions.
+The original 1.3.0 dashboard was reported working by Scott.

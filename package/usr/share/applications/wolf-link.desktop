@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wolf Link
+GenericName=Wi-Fi Adapter Monitor
+Comment=View network adapters, signal, drivers and link speeds
+Exec=/usr/bin/wolf-link
+Icon=wolf-link
+Terminal=false
+Categories=Network;Monitor;
+Keywords=WiFi;Wi-Fi;Ethernet;Network;Wireless;

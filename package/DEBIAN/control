@@ -1,0 +1,9 @@
+Package: wolf-link
+Version: 1.3.0-1
+Section: net
+Priority: optional
+Architecture: all
+Maintainer: Wolfrivex Labs <wolf-link@example.invalid>
+Depends: python3 (>= 3.9), python3-pyqt5, iproute2, iw, ethtool, iputils-ping, curl, pciutils, network-manager, python3-gi, gir1.2-glib-2.0
+Description: Wolf Link wireless and Ethernet adapter dashboard
+ Local network monitoring and optional Wi-Fi controls with a graphical desktop view.

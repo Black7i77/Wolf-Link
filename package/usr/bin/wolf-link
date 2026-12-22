@@ -1,0 +1,568 @@
+#!/usr/bin/python3 -I
+"""Wolf Link. Read-only local interface inspection."""
+import sys, os, re, json, subprocess, time, shutil
+from pathlib import Path
+from PyQt5 import QtWidgets as W, QtCore as C, QtGui as G
+
+ROOT=Path('/sys/class/net')
+PATH='/usr/sbin:/usr/bin:/sbin:/bin'
+def read(p):
+    try:return p.read_text().strip()
+    except OSError:return ''
+def run(*args):
+    try:
+        return subprocess.run(args,env={'LC_ALL':'C','PATH':PATH},capture_output=True,
+           encoding='utf8',errors='replace',timeout=2).stdout.strip()
+    except (OSError,subprocess.TimeoutExpired):return ''
+def match(text,pattern):
+    m=re.search(pattern,text,re.M)
+    return m[1].strip() if m else ''
+def field(text,name):
+    return match(text,r'^[ \t]*'+re.escape(name)+r':[ \t]*(.*)$')
+def modes(text,key):
+    chunk=match(text,r'^[ \t]*'+key+r':[ \t]*(.*(?:\n[ \t]+\d+base.*)*)')
+    return max([int(v) for v in re.findall(r'(\d+)base',chunk)],default=0)
+def speed(n):return ('%g Mbps'%n) if n else '—'
+def radio(text):
+    freq=field(text,'freq')
+    mhz=float(freq) if re.fullmatch(r'[0-9]+(?:\.\d+)?',freq) else 0
+    band='2.4 GHz' if 2400<=mhz<2500 else '5 GHz' if 4900<=mhz<5925 else '6 GHz' if 5925<=mhz<=7125 else ''
+    rate=match(text,r'tx bitrate: *([\d.]+) MBit/s')
+    return dict(ssid=field(text,'SSID'),band=band,freq=freq,signal=field(text,'signal'),
+        rate=float(rate) if rate else 0,connected='Connected to ' in text)
+def cable(text):
+    local=modes(text,'Supported link modes')
+    peer=modes(text,'Link partner advertised link modes')
+    rate=int(match(text,r'Speed: *(\d+)Mb/s') or 0)
+    return dict(rate=rate,local=local,peer=peer,duplex=field(text,'Duplex'),auto=field(text,'Auto-negotiation'))
+def advice(d):
+    if not d['connected']:
+        if d.get('state')=='Disconnected':return 'Wi-Fi is available. Click Connect to choose a network for this adapter.'
+        if d['wifi']:return 'NetworkManager status • '+d['state']+'. Check the desktop Wi-Fi settings.'
+        return 'No active cable link detected.'
+    if not d['wifi'] and not d['metric']:return 'Cable link detected. No default IPv4 route on this adapter. This does not verify internet access.'
+    if d['wifi']:return 'TX is the Wi-Fi transmit link rate. Internet speed can be lower.'
+    if 0<d['rate']<d['local']:
+        return 'This adapter supports a faster link. Check the router port and try a known-good Cat5e or Cat6 cable. Leave auto-negotiation enabled.'
+    return 'This is the wired link rate between the adapter and the next device.'
+def routes():
+    raw=run('ip','-4','-j','route','show','default')
+    try:rows=json.loads(raw)
+    except ValueError:rows=[]
+    lookup=run('ip','-4','route','get','1.1.1.1')
+    return match(lookup,r'\bdev (\S+)'),{r['dev']:r for r in sorted(rows,key=lambda r:r.get('metric',0),reverse=True) if 'dev' in r}
+def scan():
+    primary,rt=routes()
+    devices=[]
+    if not ROOT.exists():return [],primary
+    for p in sorted(ROOT.iterdir()):
+        n=p.name
+        if n.startswith('-') or n=='lo':continue
+        wifi=(p/'wireless').exists() or (p/'phy80211').exists() or n.startswith(('wl','wlan'))
+        if not wifi and not (p/'device').exists() and n not in rt:continue
+        info=run('ethtool','-i',n)
+        raw=run('iw','dev',n,'link') if wifi else run('ethtool',n)
+        d=radio(raw) if wifi else cable(raw)
+        if not wifi:
+            val=read(p/'speed')
+            if val.isdigit():d['rate']=int(val)
+            carrier=read(p/'carrier');d['connected']=carrier=='1' if carrier in ('0','1') else field(raw,'Link detected')=='yes'
+        elif not raw:d['connected']=read(p/'carrier')=='1'
+        if not d['connected']:d['rate']=0
+        r=rt.get(n,{})
+        d.update(name=n,wifi=wifi,kind='Wi-Fi' if wifi else 'Ethernet' if read(p/'type')=='1' else 'Other',
+          driver=field(info,'driver') or (p/'device/driver').resolve().name if (p/'device/driver').exists() else field(info,'driver'),
+          firmware=field(info,'firmware-version'),bus=field(info,'bus-info'),
+          ip=match(run('ip','-o','-4','addr','show','dev',n),r'inet (\S+)'),
+          gateway=r.get('gateway',''),metric=str(r.get('metric',0)) if r else '')
+        d['state']=nmstate(p) if wifi else ('Linked' if d['connected'] else 'No link')
+        if wifi and d['connected']:
+            try:d['active']=prop(device(n),DEV,'ActiveConnection')
+            except Exception:d['active']=''
+        extra(p,d,raw)
+        devices.append(d)
+    return devices,primary
+
+from collections import deque
+import ipaddress
+
+def extra(p,d,raw):
+    hw=(p/'device').resolve()
+    vendor=model=usb=ident=''
+    for part in [hw,*hw.parents]:
+        vid=read(part/'idVendor')
+        if vid:
+            ident=vid+':'+read(part/'idProduct')
+            vendor=read(part/'manufacturer')
+            model=read(part/'product')
+            if ident=='0b05:1997':vendor='ASUS';model='USB-AX56 family'
+            usb=read(part/'speed')
+            break
+    if not ident and re.fullmatch(r'[0-9a-f:.]+',hw.name):
+        ident=read(hw/'vendor')+':'+read(hw/'device')
+        model=run('lspci','-s',hw.name).partition(': ')[2]
+    info=run('iw','dev',p.name,'info') if d['wifi'] else ''
+    rate=field(raw,'tx bitrate')
+    gen=next((name for token,name in [('EHT-MCS','Wi-Fi 7'),('HE-MCS','Wi-Fi 6'),('VHT-MCS','Wi-Fi 5'),('MCS','Wi-Fi 4')] if token in rate),'')
+    def count(k):
+        data=read(p/'statistics'/k)
+        return int(data) if data.isdigit() else None
+    counters=[count(direction+'_'+key) for key in ['bytes','packets','errors','dropped'] for direction in ['rx','tx']]
+    d.update(model=' '.join(filter(None,[vendor,model])),ident=ident,usb=usb,gen=gen,
+             channel=match(info,r'channel (\d+) '),width=match(info,r'width: ([^,]+)'),
+             counts=counters,stamp=time.monotonic(),idx=read(p/'ifindex'))
+def measure(d,last):
+    now=d['stamp'];values=d['counts'][:2];rates=[None,None]
+    if last and last['idx']==d['idx'] and 0<now-last['stamp']<10:
+        for i,b in enumerate(values):
+            a=last['counts'][i]
+            if a is not None and b is not None and b>=a:rates[i]=(b-a)*8/1e6/(now-last['stamp'])
+    sig=match(d.get('signal',''),r'(-?\d+)')
+    return (*rates,int(sig) if sig else None)
+def fmt(v):
+    if v is None:return '—'
+    if v==0:return '0 b/s'
+    if v<.001:return f'{v*1e6:.0f} b/s'
+    if v<1:return f'{v*1000:.1f} kb/s'
+    return f'{v:.2f} Mb/s'
+def value(n):return '—' if n is None else f'{n:,}'
+class Chart(W.QWidget):
+    def __init__(self):
+        super().__init__();self.setMinimumSize(315,162);self.data=[];self.big=False
+    def paintEvent(self,event):
+        if not self.data:return
+        w,h=self.width(),self.height();p=G.QPainter(self);p.setRenderHint(G.QPainter.Antialiasing)
+        p.setPen(G.QColor('#25405a'));p.setBrush(G.QColor('#101f30'));p.drawRoundedRect(1,1,w-2,h-2,11,11)
+        def text(x,y,s,col='#e0edf8',sz=13):
+            f=G.QFont('DejaVu Sans');f.setPixelSize(sz+(2 if self.big else 0));p.setFont(f);p.setPen(G.QColor(col));p.drawText(x,y,s)
+        d=self.d;points=list(self.data);rx,tx,sig=points[-1]
+        text(14,24,d['name']+'   /   '+(d.get('band') or d['kind']),sz=16)
+        if sig is not None:
+            shade='#58edc6' if sig>=-60 else '#ffd078' if sig>=-75 else '#ff8596'
+            text(w-126,24,str(sig)+' dBm',shade)
+            for j in range(4):
+                p.fillRect(w-45+8*j,25-4*(j+1),5,4*(j+1),G.QColor(shade if sig>=[-100,-75,-65,-55][j] else '#324456'))
+        else:text(w-148,24,'Linked' if d['connected'] else d['state'],'#adc2d6')
+        text(14,47,'↓ '+fmt(rx),'#53ebc7',15);text(w//2,47,'↑ '+fmt(tx),'#7fbcff',15)
+        top=60;bottom=h-47
+        for y in [top,(top+bottom)//2,bottom]:p.fillRect(14,y,w-28,1,G.QColor('#24394c'))
+        peak=max([.001]+[v for t in points for v in t[:2] if v is not None])
+        for i,col in enumerate(['#53ebc7','#7fbcff','#e2b0ff']):
+            p.setPen(G.QPen(G.QColor(col),1.6 if i==2 else 2))
+            prev=None
+            for j,t in enumerate(points):
+                if t[i] is None:prev=None;continue
+                norm=max(0,min(1,(t[i]+100)/80)) if i==2 else t[i]/peak
+                pt=C.QPointF(w-15-(len(points)-1-j)*(w-30)/59,bottom-norm*(bottom-top))
+                if prev is not None:p.drawLine(prev,pt)
+                prev=pt
+            if prev:p.setBrush(G.QColor(col));p.drawEllipse(prev,3,3)
+        text(14,h-25,'Peak  '+fmt(peak) if any(v for t in points for v in t[:2]) else 'No traffic measured','#abc3d9',12)
+        if sig is not None:text(w-161,h-25,'Signal  −100 to −20','#e2b0ff',12)
+        a,b=d['counts'][2:4];text(14,h-8,'Packets    ↓ '+value(a)+'     ↑ '+value(b),'#c0d4e6',12)
+        p.end()
+
+class Checks(C.QThread):
+    result=C.pyqtSignal(str)
+    def run(self):
+        parts=[]
+        try:
+            address=str(ipaddress.IPv4Address(self.gateway))
+            reply=run('ping','-n','-c','1','-W','1','-I',self.iface,address)
+            latency=match(reply,r'time([=<][0-9.]+ ms)')
+            parts.append('Gateway    '+(latency.lstrip('=') if latency else 'No reply or ping unavailable'))
+        except ValueError:parts.append('Gateway    No IPv4 gateway listed')
+        if not self.isInterruptionRequested():
+            resolved=run('getent','ahostsv4','example.com')
+            parts.append('Name lookup    '+('Resolved example.com' if resolved else 'No IPv4 answer'))
+        if not self.isInterruptionRequested():
+            code=run('curl','-q','-4','-s','--max-time','1.8','-I','-o','/dev/null','-w','%{http_code}','https://example.com/')
+            parts.append('HTTPS    '+('Reached example.com  •  HTTP '+code if code.isdigit() and int(code)>0 else 'No verified response'))
+        self.result.emit('\n'.join(parts))
+
+class Worker(C.QThread):
+    done=C.pyqtSignal(object,str,str)
+    def run(self):
+        try:
+            rows,primary=scan()
+            missing=[x for x in ['iw','ip','ethtool'] if not shutil.which(x,path=PATH)]
+            self.done.emit(rows,primary,('Missing tools • '+', '.join(missing)) if missing else '')
+        except Exception as e:self.done.emit([],'','Unable to read network data • '+type(e).__name__)
+
+def label(text='',style=''):
+    l=W.QLabel(text);l.setTextFormat(C.Qt.PlainText);l.setStyleSheet(style);return l
+mint='color:#63ebc7;font-weight:700;'
+muted='color:#a6b9cd;'
+ASSETS=Path(__file__).resolve().parent.parent/'share'
+class Panorama(W.QWidget):
+    def __init__(self):
+        super().__init__()
+        self.art=G.QPixmap(str(ASSETS/'wolf-link/aurora.png'))
+        self.setMinimumHeight(117);self.setMaximumHeight(370)
+        self.setSizePolicy(W.QSizePolicy.Expanding,W.QSizePolicy.Expanding)
+        self.update_stats('',[],True)
+    def update_stats(self,name,rows,loading=False):
+        self.route=name or 'Unknown'
+        self.caption='Reading adapters…' if loading else str(sum(d['connected'] for d in rows))+' of '+str(len(rows))+' links active'
+        self.active=next((d for d in rows if d['name']==name),None)
+        self.setAccessibleName('IPv4 route to 1.1.1.1 via '+self.route+' • '+self.caption)
+        self.update()
+    def paintEvent(self,event):
+        p=G.QPainter(self);p.setRenderHints(G.QPainter.Antialiasing|G.QPainter.SmoothPixmapTransform)
+        w,h=self.width(),self.height()
+        box=C.QRectF(.5,.5,w-1,h-1)
+        clip=G.QPainterPath();clip.addRoundedRect(box,15,15);p.setClipPath(clip)
+        p.fillRect(self.rect(),G.QColor('#031222'))
+        if not self.art.isNull():
+            width=int(min(max(3*h,.76*w),max(3*h,5*h)))
+            p.drawPixmap(w-width,int((h-width/3)*.48),width,int(width/3),self.art)
+        fade=G.QLinearGradient(0,0,w,0)
+        for loc,alpha in [(0,249),(.32,223),(.6,0)]:
+            fade.setColorAt(loc,G.QColor(4,19,34,alpha))
+        p.fillRect(self.rect(),fade)
+        p.setPen(G.QColor('#265064'));p.drawPath(clip)
+        def write(x,y,s,px,color,bold=False):
+            font=G.QFont('DejaVu Sans');font.setPixelSize(px);font.setBold(bold)
+            p.setPen(G.QColor(color));p.setFont(font);p.drawText(x,y,s)
+            return x+p.fontMetrics().horizontalAdvance(s)
+        x=26;mid=h//2
+        write(x,mid-30,'IPV4 ROUTE   /   1.1.1.1',13,'#6cf2d5',True)
+        n=write(x,mid+10,self.route,32,'#f3faff',True)
+        if self.active:
+            write(n+16,mid+9,self.active['kind'],18,'#b9d5e8')
+        p.setBrush(G.QColor('#50ebc5' if self.active else '#899eae'));p.setPen(C.Qt.NoPen);p.drawEllipse(x,mid+31,9,9)
+        txt=self.caption
+        if self.active and self.active['rate']:txt+='    •    '+speed(self.active['rate'])
+        write(x+19,mid+41,txt,16,'#def4ff')
+        p.end()
+
+from gi.repository import GLib, Gio
+import pwd
+V=GLib.Variant
+NM='org.freedesktop.NetworkManager'
+BASE='/org/freedesktop/NetworkManager'
+DEV=NM+'.Device'
+WIFI=DEV+'.Wireless'
+AP=NM+'.AccessPoint'
+def call(path,interface,method,args=None,timeout=4000):
+    bus=Gio.bus_get_sync(Gio.BusType.SYSTEM,None)
+    return bus.call_sync(NM,path,interface,method,args,None,Gio.DBusCallFlags.NONE,timeout,None).unpack()
+def prop(path,interface,key):
+    return call(path,'org.freedesktop.DBus.Properties','Get',V('(ss)',(interface,key)))[0]
+def device(name):
+    path=call(BASE,NM,'GetDeviceByIpIface',V('(s)',(name,)))[0]
+    if prop(path,DEV,'DeviceType')!=2:raise ValueError('Select a Wi-Fi adapter.')
+    return path
+def nmstate(p):
+    num=match(run('nmcli','-g','GENERAL.STATE','device','show',p.name),r'^(\d+)')
+    if num=='20':
+        phy=(p/'phy80211').resolve().name
+        for r in Path('/sys/class/rfkill').glob('rfkill*'):
+            if read(r/'name')==phy:
+                if read(r/'hard')=='1':return 'Hardware blocked'
+                if read(r/'soft')=='1':return 'Radio blocked'
+        if run('nmcli','radio','wifi')=='disabled':return 'Wi-Fi disabled'
+    return {'10':'Unmanaged','20':'Unavailable','30':'Disconnected','100':'Connected','110':'Disconnecting','120':'Failed'}.get(num,'Connecting' if num else 'No link')
+def profile(name,path,entry,secret):
+    ap,ssid,mode,_,_=entry
+    security={'key-mgmt':V('s',mode),'psk':V('s',secret),'psk-flags':V('u',2)}
+    args={'connection':{'id':V('s','Wolf Link '+name),'interface-name':V('s',name),'type':V('s','802-11-wireless'),
+          'permissions':V('as',['user:'+pwd.getpwuid(os.getuid()).pw_name+':']),'autoconnect':V('b',False)},
+          '802-11-wireless':{'ssid':V('ay',ssid),'mode':V('s','infrastructure')},
+          '802-11-wireless-security':security}
+    for family in ['ipv4','ipv6']:
+        args[family]={'method':V('s','auto'),'route-metric':V('x',900)}
+    return V('(a{sa{sv}}ooa{sv})',(args,path,ap,{'persist':V('s','volatile')}))
+def networks(path):
+    try:
+        call(path,WIFI,'RequestScan',V('(a{sv})',({},)))
+        time.sleep(2)
+    except GLib.Error:pass
+    choices={}
+    for obj in call(path,WIFI,'GetAllAccessPoints')[0]:
+        try:
+            item=call(obj,'org.freedesktop.DBus.Properties','GetAll',V('(s)',(AP,)))[0]
+            ssid=bytes(item['Ssid']);flags=item['RsnFlags']
+            mode='wpa-psk' if flags&256 else 'sae' if flags&1024 else ''
+            if not mode or not ssid or item.get('Mode')!=2:continue
+            freq=item['Frequency'];band='2.4 GHz' if freq<3000 else '5 GHz' if freq<5925 else '6 GHz'
+            key=(ssid,mode,band);strength=item['Strength']
+            if key not in choices or choices[key][3]<strength:choices[key]=(obj,ssid,mode,strength,band)
+        except (GLib.Error,KeyError):continue
+    return sorted(choices.values(),key=lambda r:-r[3])
+class NetworkJob(C.QThread):
+    ready=C.pyqtSignal(object)
+    def run(self):
+        try:
+            path=device(self.name)
+            if read(ROOT/self.name/'ifindex')!=self.index or not self.index:raise ValueError('Adapter changed. Refresh and try again.')
+            state=prop(path,DEV,'State')
+            if self.action=='leave':
+                if state!=100 or prop(path,DEV,'ActiveConnection')!=self.active:raise ValueError('Connection changed. Refresh first.')
+                call(path,DEV,'Disconnect',timeout=30000)
+                self.ready.emit('Disconnect request accepted. Check the updated status.');return
+            if state!=30:raise ValueError('NetworkManager reports that this adapter is no longer disconnected. Refresh and check the status.')
+            if self.action=='list':
+                self.path=path;self.ready.emit(networks(path));return
+            if self.path!=path or prop(self.entry[0],AP,'Ssid')!=list(self.entry[1]):raise ValueError('The network changed. Scan again.')
+            params=profile(self.name,path,self.entry,self.secret);self.secret=''
+            active=call(BASE,NM,'AddAndActivateConnection2',params,30000)[1];del params
+            for i in range(45):
+                status=prop(active,NM+'.Connection.Active','State')
+                if status==2:self.ready.emit('Connected to Wi-Fi. Internet access has not been tested.');return
+                if status in (3,4):raise ValueError('Connection failed. Check your password and signal.')
+                time.sleep(1)
+            self.ready.emit('Still waiting for NetworkManager. Refresh to check the final status.')
+        except ValueError as e:self.ready.emit(str(e))
+        except Exception as e:
+            msg=str(e).lower()
+            if 'authoriz' in msg or 'permission' in msg:self.ready.emit('Access denied. Check your desktop NetworkManager permissions.')
+            else:self.ready.emit('NetworkManager could not complete the request. Check the adapter, password and signal, then try again.')
+        finally:self.secret=''
+class Join(W.QDialog):
+    def __init__(self,parent,name,entries):
+        super().__init__(parent);self.setWindowTitle('Join Wi-Fi • '+name);self.setMinimumWidth(470)
+        col=W.QVBoxLayout(self);col.setContentsMargins(22,22,22,22);col.setSpacing(14)
+        col.addWidget(label('Connect '+name,mint+'font-size:21px;'))
+        col.addWidget(label('Select your network   •   WPA2 / WPA3 Personal'))
+        self.list=W.QComboBox();self.list.setMinimumContentsLength(28);self.list.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        for ap,ssid,mode,strength,band in entries:
+            text=''.join(c if c.isprintable() else '?' for c in ssid.decode('utf8','replace'))
+            self.list.addItem(text+'    /    '+band+'    /    '+str(strength)+'%')
+        col.addWidget(self.list);self.pw=W.QLineEdit();self.pw.setPlaceholderText('Wi-Fi password');self.pw.setEchoMode(W.QLineEdit.Password)
+        self.pw.setStyleSheet('padding:10px;border:1px solid #5f92ac;border-radius:6px;');col.addWidget(self.pw)
+        note=label('Temporary connection. NetworkManager drops this profile when disconnected. Joining can change routes and DNS while active.',muted);note.setWordWrap(True);col.addWidget(note)
+        buttons=W.QDialogButtonBox(W.QDialogButtonBox.Cancel);ok=buttons.addButton('Connect',W.QDialogButtonBox.AcceptRole);ok.setEnabled(False)
+        self.pw.textChanged.connect(lambda s:ok.setEnabled(bool(s)))
+        self.list.currentIndexChanged.connect(lambda _:self.pw.clear())
+        buttons.accepted.connect(self.accept);buttons.rejected.connect(self.reject);col.addWidget(buttons)
+
+class Dashboard(W.QWidget):
+    def __init__(self,demo=False):
+        super().__init__();self.rows=[];self.primary='';self.demo=demo
+        self.setWindowTitle('Wolf Link  •  Wi-Fi & Ethernet');self.resize(1080,min(835,W.QApplication.primaryScreen().availableGeometry().height()-60))
+        self.setWindowIcon(G.QIcon(str(ASSETS/'pixmaps/wolf-link.png')))
+        self.setStyleSheet("""
+        QWidget{background:#081624;color:#edf5ff;font:15px 'DejaVu Sans'}
+        QPushButton{background:#1c3146;border:1px solid #30475d;padding:10px 16px;border-radius:8px;font-weight:600}
+        QPushButton:pressed{background:#214961} QPushButton:hover{border-color:#63ebc7} QPushButton:disabled{color:#8799aa}
+        QPushButton#go{background:#63ebc7;color:#092524} QPushButton#go:disabled{background:#22374a;color:#a5bed0}
+        QTableWidget{background:#101e2e;border:1px solid #25394b;border-radius:9px;outline:none}
+        QTableWidget::item{padding-left:8px;border-bottom:1px solid #213345}
+        QTableWidget::item:selected{background:#164055;color:#ffffff}
+        QHeaderView::section{background:#182b3e;color:#b8c9de;text-align:left;border:0px;padding:10px;font-weight:600}
+        QCheckBox{spacing:8px} QCheckBox::indicator{width:16px;height:16px;border:2px solid #7893ab;border-radius:4px} QCheckBox::indicator:checked{background:#63ebc7;border:2px solid #63ebc7}
+        QFrame#box{background:#111f2e;border:1px solid #25394b;border-radius:12px}
+        QFrame#box QLabel{background:transparent}
+        QTabWidget::pane{border:0px}
+        QTabBar::tab{min-width:130px;padding:8px 12px;color:#9eb6cd;border-bottom:2px solid #203649;font-weight:600}
+        QTabBar::tab:selected{color:#63ebc7;border-bottom:2px solid #63ebc7}
+        QComboBox,QPlainTextEdit{background:#102337;border:1px solid #284059;padding:7px;border-radius:7px}
+        QScrollArea{border:none}
+        """)
+        layout=W.QVBoxLayout(self);layout.setContentsMargins(24,13,24,13);layout.setSpacing(11)
+        head=W.QHBoxLayout();layout.addLayout(head)
+        logo=label();logo.setPixmap(self.windowIcon().pixmap(46,46));head.addWidget(logo)
+        head.addWidget(label('Wolf Link','font-size:27px;font-weight:bold;'));head.addSpacing(12)
+        head.addWidget(label('SAMPLE DATA' if demo else 'v1.3',mint+'font-size:12px;background:#103136;border-radius:6px;padding:6px 10px;'));head.addStretch()
+        self.original=self.styleSheet()
+        self.big=W.QCheckBox('Large text');head.addWidget(self.big);self.big.toggled.connect(self.larger)
+        full=W.QPushButton('Full screen');head.addWidget(full);full.setShortcut('F11');full.clicked.connect(self.fullscreen)
+        self.esc=W.QShortcut(G.QKeySequence('Escape'),self);self.esc.activated.connect(lambda:self.showNormal() if self.isFullScreen() else None)
+        self.state=label();head.addSpacing(12);head.addWidget(self.state)
+        self.toggle=W.QPushButton();self.toggle.clicked.connect(self.switch);head.addWidget(self.toggle)
+        self.toggle.setToolTip('Start or stop monitoring only. Connections stay active.')
+        self.refresh=W.QPushButton('Refresh');self.refresh.setObjectName('go');head.addWidget(self.refresh)
+        self.refresh.clicked.connect(self.load)
+        self.banner=Panorama();layout.addWidget(self.banner,3)
+        outer=layout;self.tabs=W.QTabWidget();outer.addWidget(self.tabs,8)
+        overview=W.QWidget();self.tabs.addTab(overview,'Overview');self.tabs.setTabToolTip(0,'Quick view • select an adapter for a plain-language explanation')
+        layout=W.QVBoxLayout(overview);layout.setContentsMargins(0,6,0,0);layout.setSpacing(6)
+        self.table=W.QTableWidget(0,6);t=self.table;t.setHorizontalHeaderLabels(['Adapter','Type','Status','Signal','Link / TX','Metric'])
+        t.verticalHeader().hide();t.verticalHeader().setDefaultSectionSize(42);t.setShowGrid(False);t.setAlternatingRowColors(False)
+        t.horizontalHeader().setDefaultAlignment(C.Qt.AlignLeft|C.Qt.AlignVCenter)
+        t.horizontalHeader().setSectionResizeMode(W.QHeaderView.Stretch)
+        t.horizontalHeader().setMinimumSectionSize(110);t.horizontalHeader().setSectionResizeMode(2,W.QHeaderView.Fixed);t.setColumnWidth(2,212)
+        t.setVerticalScrollMode(W.QAbstractItemView.ScrollPerPixel);t.setSelectionBehavior(W.QAbstractItemView.SelectRows);t.setSelectionMode(W.QAbstractItemView.SingleSelection)
+        t.setEditTriggers(W.QAbstractItemView.NoEditTriggers);t.setMinimumHeight(158)
+        t.itemSelectionChanged.connect(self.details);layout.addWidget(t,5)
+        line=W.QHBoxLayout();layout.addLayout(line);self.title=label('', 'font-size:19px;font-weight:bold;');line.addWidget(self.title);line.addStretch()
+        self.joining=False;self.net=NetworkJob(self);self.net.ready.connect(self.netresult)
+        self.act=W.QPushButton('Connect');self.act.setObjectName('go');self.act.clicked.connect(self.wifi_action);line.addWidget(self.act);self.act.hide()
+        self.private=W.QCheckBox('Show IPs and network name');self.private.toggled.connect(self.details);line.addWidget(self.private)
+        frame=W.QFrame();frame.setObjectName('box');layout.addWidget(frame)
+        grid=W.QGridLayout(frame);grid.setContentsMargins(16,12,16,12);grid.setHorizontalSpacing(16);grid.setVerticalSpacing(8)
+        self.fields=[]
+        for i in range(8):
+            k=label('',muted);v=label();v.setTextInteractionFlags(C.Qt.TextSelectableByMouse);v.setWordWrap(True);v.setMinimumWidth(120);v.setSizePolicy(W.QSizePolicy.Ignored,W.QSizePolicy.Preferred)
+            grid.addWidget(k,i//2,(i%2)*2);grid.addWidget(v,i//2,(i%2)*2+1);self.fields.append((k,v))
+        grid.setColumnStretch(1,1);grid.setColumnStretch(3,1)
+        self.tip=label('','color:#ffcf86;');self.tip.setWordWrap(True);layout.addWidget(self.tip)
+        footer=W.QHBoxLayout();outer.addLayout(footer);self.status=label('',muted);self.status.setWordWrap(True);footer.addWidget(self.status,1)
+        self.copy=W.QPushButton('Copy summary');self.copy.clicked.connect(self.report);footer.addWidget(self.copy)
+        self.charts={};self.history={};self.last={}
+        self.graphpage=W.QWidget();self.tabs.addTab(self.graphpage,'Live traffic')
+        gl=W.QVBoxLayout(self.graphpage)
+        note=label('↓ Download     ↑ Upload      •      Purple line = Wi-Fi signal (dBm)      •      Last 60 samples per adapter',muted);note.setWordWrap(True);gl.addWidget(note)
+        scroll=W.QScrollArea();scroll.setWidgetResizable(True);gl.addWidget(scroll)
+        self.cards=W.QWidget();scroll.setWidget(self.cards);self.grid=W.QGridLayout(self.cards);self.grid.setSpacing(10)
+        self.empty=label('Waiting for adapters…');gl.addWidget(self.empty)
+        page=W.QWidget();self.tabs.addTab(page,'Advanced')
+        al=W.QVBoxLayout(page);self.combo=W.QComboBox();al.addWidget(self.combo);self.combo.currentIndexChanged.connect(self.advanced)
+        self.hardware=W.QPlainTextEdit();self.hardware.setReadOnly(True);al.addWidget(self.hardware)
+        page=W.QWidget();self.tabs.addTab(page,'Diagnostics')
+        dl=W.QVBoxLayout(page);guide=label('Quick guide',mint);dl.addWidget(guide)
+        guide=label('Connected means a link is up. Preferred marks the route Linux chose for 1.1.1.1. A lower metric usually wins between matching routes. Open Live traffic to see actual transfer rates.',muted);guide.setWordWrap(True);dl.addWidget(guide)
+        self.diagnosis=label();self.diagnosis.setWordWrap(True);dl.addWidget(self.diagnosis)
+        desc=label('Run once to ping the preferred IPv4 gateway and check name resolution and HTTPS at example.com over the system route. A missing reply alone does not prove a fault.',muted);desc.setWordWrap(True);dl.addWidget(desc)
+        self.check=W.QPushButton('Run connection tests');self.check.clicked.connect(self.testnet);dl.addWidget(self.check)
+        self.out=label('No tests run.');self.out.setWordWrap(True);dl.addWidget(self.out);dl.addStretch()
+        self.checker=Checks(self);self.checker.result.connect(self.testdone)
+        self.worker=Worker(self);self.worker.done.connect(self.accept)
+        self.timer=C.QTimer(self);self.timer.timeout.connect(self.load)
+        self.refresh.setShortcut('F5');self.running=False;self.discard=False;self.closing=False
+        self.switch()
+    def wifi_action(self):
+        i=self.table.currentRow()
+        if self.demo or i<0 or self.joining:return
+        d=self.rows[i]
+        if not d['wifi']:return
+        self.joining=True
+        self.net.name=d['name'];self.net.index=d['idx']
+        if d['connected']:
+            self.net.active=d.get('active','')
+            if not self.net.active or W.QMessageBox.question(self,'Disconnect Wi-Fi','Disconnect '+d['name']+'? This can interrupt calls and downloads on this adapter.',W.QMessageBox.Yes|W.QMessageBox.Cancel,W.QMessageBox.Cancel)!=W.QMessageBox.Yes:
+                self.joining=False;return
+            self.net.action='leave'
+        else:self.net.action='list'
+        self.act.setEnabled(False);self.net.start()
+    def netresult(self,result):
+        if self.closing:return
+        if isinstance(result,list):
+            if result:
+                dlg=Join(self,self.net.name,result)
+                if dlg.exec_()==W.QDialog.Accepted:
+                    self.net.entry=result[dlg.list.currentIndex()]
+                    self.net.secret=dlg.pw.text();dlg.pw.clear();dlg.deleteLater()
+                    self.net.action='join';self.net.wait();self.net.start();return
+                dlg.pw.clear();dlg.deleteLater();result=''
+            else:result='No visible WPA2 or WPA3 Personal networks found on '+self.net.name+'. Try again after a few seconds or use the desktop network menu.'
+        self.joining=False;self.details();self.load()
+        if result:W.QMessageBox.information(self,'Wolf Link • '+self.net.name,result)
+    def testnet(self):
+        if self.checker.isRunning() or self.demo or self.closing:return
+        self.checker.iface=self.primary
+        self.checker.gateway=next((d['gateway'] for d in self.rows if d['name']==self.primary),'')
+        self.check.setEnabled(False);self.out.setText('Testing…');self.checker.start()
+    def testdone(self,s):
+        self.check.setEnabled(True)
+        self.out.setText('Last check  •  '+(self.checker.iface or 'system route')+'  •  '+time.strftime('%H:%M:%S')+'\n'+s)
+    def advanced(self,*args):
+        name=self.combo.currentText();d=next((r for r in self.rows if r['name']==name),None)
+        if not d:self.hardware.clear();return
+        fields=[('Device',d['model']),('Hardware ID',d['ident']),('Driver',d['driver']),('Firmware',d['firmware']),('Bus',d['bus']),('USB link',d['usb']+' Mbps' if d['usb'] else '')]
+        if d['wifi']:fields.extend([('Current TX mode',d['gen']),('Channel',d['channel']),('Channel width',d['width'])])
+        else:fields.extend([('Adapter maximum',speed(d['local'])),('Peer advertised',speed(d['peer']))])
+        text='\n'.join(k+'    '+(v or '—') for k,v in fields)+'\n\nInterface counters since creation or reset    •    RX / TX'
+        for j,key in enumerate(['Bytes','Packets','Errors','Drops']):text+='\n'+key+'    '+'  /  '.join(map(value,d['counts'][2*j:2*j+2]))
+        text+='\n\nSources    Linux interface counters (sysfs), ip route, iw, ethtool and NetworkManager'
+        bar=self.hardware.verticalScrollBar();old=bar.value();self.hardware.setPlainText(text);bar.setValue(old)
+    def updatecards(self):
+        names=[d['name'] for d in self.rows]
+        if names!=list(self.charts):
+            for c in self.charts.values():self.grid.removeWidget(c);c.deleteLater()
+            self.charts={n:Chart() for n in names}
+            self.history={n:self.history.get(n,deque(maxlen=60)) for n in names}
+            for i,c in enumerate(self.charts.values()):self.grid.addWidget(c,i//2,i%2)
+            old=self.combo.currentText();self.combo.blockSignals(True);self.combo.clear();self.combo.addItems(names)
+            if old in names:self.combo.setCurrentText(old)
+            self.combo.blockSignals(False)
+        self.empty.setVisible(not names)
+        for d in self.rows:
+            n=d['name'];chart=self.charts[n];last=self.last.get(n)
+            if last and last['idx']!=d['idx']:self.history[n].clear()
+            if last and last['stamp']==d['stamp']:continue
+            self.history[n].append(measure(d,last));chart.data=self.history[n];chart.d=d;chart.big=self.big.isChecked();chart.update()
+        self.last={d['name']:d for d in self.rows};self.advanced()
+        self.diagnosis.setText('\n'.join(d['name']+'    '+advice(d) for d in self.rows[:4]) or 'No adapter readings.')
+    def switch(self):
+        self.running=not self.running
+        self.toggle.setText('■  Stop monitor' if self.running else '▶  Start monitor')
+        self.toggle.setStyleSheet('color:#071926;background:'+('#ff8999' if self.running else '#60e7c4')+';')
+        self.state.setText('●  LIVE' if self.running else 'Ⅱ  PAUSED')
+        self.state.setStyleSheet(mint if self.running else 'color:#ffd078;font-weight:bold;')
+        if self.running:
+            self.last={}
+            for h in self.history.values():h.append((None,None,None))
+            self.timer.start(2000);self.load()
+        else:
+            self.timer.stop();self.discard=True;self.refresh.setEnabled(True)
+            self.status.setText('Monitoring paused. Refresh takes one reading. Network connections are unchanged.')
+    def accept(self,rows,primary,error):
+        if not self.discard and not self.closing:self.showdata(rows,primary,error)
+    def larger(self,on):
+        self.setStyleSheet(self.original.replace('15px', '18px') if on else self.original)
+        for c in self.charts.values():c.big=on;c.update()
+        self.table.horizontalHeader().setMinimumSectionSize(142 if on else 110);self.table.setColumnWidth(2,244 if on else 212)
+        self.table.verticalHeader().setDefaultSectionSize(48 if on else 40)
+    def fullscreen(self):
+        if self.isFullScreen():self.showNormal()
+        else:self.showFullScreen()
+    def resizeEvent(self,e):
+        super().resizeEvent(e)
+        height=e.size().height()
+        self.layout().setSpacing(6 if height<705 else 11)
+        self.table.verticalHeader().setDefaultSectionSize(max(32,min(56,(height-350)//10)))
+        self.table.setMinimumHeight(131 if height<705 else 183)
+    def load(self):
+        if self.demo or self.worker.isRunning() or self.closing:return
+        self.discard=False;self.refresh.setEnabled(False);self.worker.start()
+    def showdata(self,rows,primary,error=''):
+        index=self.table.currentRow()
+        prev=self.rows[index]['name'] if 0<=index<len(self.rows) else primary
+        self.rows=rows;self.primary=primary;self.refresh.setEnabled(True);self.copy.setEnabled(bool(rows))
+        self.banner.update_stats(primary,rows)
+        t=self.table;t.blockSignals(True);t.setRowCount(len(rows));sel=0
+        for i,d in enumerate(rows):
+            if prev==d['name']:sel=i
+            status='Preferred' if d['name']==primary and d['connected'] else ('Connected' if d['wifi'] or d['metric'] else 'Link only') if d['connected'] else d['state']
+            for j,val in enumerate([d['name'],d.get('band') or d['kind'],status,d.get('signal') or '—',speed(d['rate']),d['metric'] or '—']):
+                cell=W.QTableWidgetItem(('●  ' if d['connected'] else '○  ')+val if j==2 else val);cell.setToolTip(val)
+                if j==2:cell.setForeground(G.QColor('#60e7c4' if d['connected'] else '#a6b9cd'))
+                t.setItem(i,j,cell)
+        if rows:t.selectRow(sel)
+        t.blockSignals(False);self.details();self.updatecards()
+        self.status.setText(error or ('Preview   •   Example adapter readings' if self.demo else 'Updated '+time.strftime('%H:%M:%S')+'   •   Summary hides local IPs and Wi-Fi names'))
+    def details(self):
+        i=self.table.currentRow();d=self.rows[i] if 0<=i<len(self.rows) else None
+        if d and self.table.hasFocus() and self.combo.findText(d['name'])>=0:self.combo.setCurrentText(d['name'])
+        self.title.setText(d['name']+'   ·   '+d['kind'] if d else 'No adapters detected')
+        self.tip.setText(advice(d) if d else 'Check that your adapter is attached and recognised by Linux, then refresh.')
+        self.act.setVisible(bool(d and d['wifi']))
+        if d and d['wifi']:
+            self.act.setText(('Disconnect ' if d['connected'] else 'Connect ')+d['name'])
+            self.act.setEnabled(not self.joining and (bool(d.get('active')) if d['connected'] else d['state']=='Disconnected'))
+        if self.joining:self.act.setText('Working on '+self.net.name+'…')
+        pairs=[]
+        if d:
+            def masked(key):return (d.get(key) or '—') if self.private.isChecked() else 'Hidden'
+            pairs=[('Driver',d['driver']),('Device bus',d['bus']),('Local IPv4',masked('ip')),('Gateway',masked('gateway'))]
+            if d['wifi']:pairs += [('Network',masked('ssid')),('Frequency',d['freq']+' MHz' if d['freq'] else ''),('Firmware',d['firmware']),('TX rate',speed(d['rate']))]
+            else:pairs += [('Adapter max',speed(d['local'])),('Peer advertised',speed(d['peer'])),('Duplex',d['duplex']),('Auto-negotiate',d['auto'])]
+        for (k,v),(name,val) in zip(self.fields,pairs or [('', '')]*8):
+            k.setText(name);v.setText(val or '—');v.setToolTip(val or 'Unavailable')
+    def report(self):
+        lines=['Wolf Link 1.3 • IPv4 route to 1.1.1.1 via '+(self.primary or 'unknown')]
+        for d in self.rows:
+            lines.append(' | '.join([d['name'],d['kind'],d['driver'],'up' if d['connected'] else 'down',speed(d['rate']),d.get('signal',''),d.get('band',''),'metric '+(d['metric'] or '—')]))
+            if not d['wifi']:lines.append('Adapter max '+speed(d['local'])+' | Peer advertised '+speed(d['peer']))
+        W.QApplication.clipboard().setText('\n'.join(lines));self.status.setText('Summary copied without local addresses or Wi-Fi names.')
+    def closeEvent(self,event):
+        if self.net.isRunning():
+            event.ignore();self.status.setText('Wait for the Wi-Fi request to finish before closing.');return
+        self.closing=True;self.checker.requestInterruption()
+        if self.worker.isRunning() or self.checker.isRunning():
+            event.ignore();self.timer.stop();self.hide();C.QTimer.singleShot(200,self.close)
+        else:event.accept()
+if __name__=='__main__':
+    app=W.QApplication(sys.argv);app.setStyle('Fusion');window=Dashboard();window.show();sys.exit(app.exec_())

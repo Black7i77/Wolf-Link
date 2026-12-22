@@ -1,0 +1,14 @@
+Wolf Link
+Copyright (C) 2026 Scott Pollock / Wolfrivex Labs
+
+Wolf Link's application source, tests, documentation and original project
+artwork are distributed under the GNU General Public License, version 3
+(GPL-3.0-only). See the accompanying GPL-3 text.
+
+PyQt5 is a separate library obtained through the Linux package manager.
+It is available under GPLv3 or a commercial licence from Riverbank Computing.
+Wolf Link uses the GPL route. Other independently installed packages retain
+their own licences and copyright notices. No third-party runtime packages
+are bundled in this installer.
+
+Complete Wolf Link source, assets and build scripts accompany the release.
